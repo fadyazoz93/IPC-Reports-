@@ -28,12 +28,14 @@ function loadLocalData() {
         id: "center-1",
         name: "مستشفى المنيا الجامعى للعيون",
         hospital_name: "مستشفى المنيا الجامعى للعيون",
+        inspection_days: "[6,0,1,2,3,4,5]",
         created_at: new Date().toISOString()
       },
       {
         id: "center-2",
         name: "مركز صحة الأسرة بالمنيا",
         hospital_name: "مركز صحة الأسرة بالمنيا",
+        inspection_days: "[6,0,1,2,3,4,5]",
         created_at: new Date().toISOString()
       }
     ]
@@ -91,12 +93,18 @@ const localDbExecutor = {
     }
 
     // 3. Select Centers
-    if (normalizedSql.includes('FROM "Centers"')) {
+    if (normalizedSql.toUpperCase().startsWith('SELECT') && normalizedSql.includes('FROM "Centers"')) {
       const data = loadLocalData();
-      let list = data["Centers"] || [];
+      let list = [...(data["Centers"] || [])];
       if (normalizedSql.includes("WHERE name = ?")) {
         const targetName = queryArgs[0];
         list = list.filter((c: any) => c.name === targetName);
+      }
+      if (normalizedSql.includes("ORDER BY created_at ASC")) {
+        list.sort((a: any, b: any) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+      }
+      if (normalizedSql.includes("LIMIT 1")) {
+        list = list.slice(0, 1);
       }
       return { rows: list };
     }
@@ -105,11 +113,15 @@ const localDbExecutor = {
     if (normalizedSql.includes('INTO "Centers"')) {
       const data = loadLocalData();
       if (!data["Centers"]) data["Centers"] = [];
+      const hasInspectionDaysCol = normalizedSql.includes("inspection_days");
       const newCenter = {
         id: queryArgs[0] || Date.now().toString(),
         name: queryArgs[1] || "",
         hospital_name: queryArgs[2] || queryArgs[1] || "",
-        created_at: queryArgs[3] || new Date().toISOString()
+        created_at: queryArgs[3] || new Date().toISOString(),
+        inspection_days: hasInspectionDaysCol
+          ? String(queryArgs[4] ?? "[6,0,1,2,3,4,5]")
+          : "[6,0,1,2,3,4,5]"
       };
       const existingIdx = data["Centers"].findIndex((c: any) => c.name === newCenter.name);
       if (existingIdx >= 0) {
@@ -125,13 +137,24 @@ const localDbExecutor = {
       return { rows: [] };
     }
 
-    // 4b. Update Center hospital_name
+    // 4b. Update Center (hospital_name and/or inspection_days)
     if (normalizedSql.includes('UPDATE "Centers"')) {
       const data = loadLocalData();
-      const newHospName = queryArgs[0] || "";
-      const targetName = queryArgs[1] || "";
+      const whereIdx = normalizedSql.indexOf(" WHERE ");
+      const setIdx = normalizedSql.indexOf(" SET ");
+      const setPart = setIdx >= 0 && whereIdx > setIdx ? normalizedSql.slice(setIdx + 5, whereIdx) : "";
+      const setFields = setPart
+        .split(",")
+        .map(s => s.trim().split("=")[0].trim())
+        .filter(Boolean);
+      const updates: Record<string, any> = {};
+      let argCursor = 0;
+      for (const field of setFields) {
+        updates[field] = queryArgs[argCursor++];
+      }
+      const targetName = String(queryArgs[argCursor] ?? "");
       data["Centers"] = (data["Centers"] || []).map((c: any) =>
-        c.name === targetName ? { ...c, hospital_name: newHospName } : c
+        c.name === targetName ? { ...c, ...updates } : c
       );
       if (localDbExecutor._isBatching) {
         inMemoryDb = data;
@@ -233,16 +256,30 @@ const localDbExecutor = {
       const data = loadLocalData();
       if (normalizedSql.includes("report_date = ?")) {
         const rDate = String(getArgForClause("report_date = ?") || "");
-        const rPeriod = normalizedSql.includes("period = ?") ? String(getArgForClause("period = ?") || "") : null;
-        const rDept = normalizedSql.includes("department = ?") ? String(getArgForClause("department = ?") || "") : null;
-        const rInsp = normalizedSql.includes("inspector = ?") ? String(getArgForClause("inspector = ?") || "") : null;
+        const rPeriod = normalizedSql.includes("period, '') = ?")
+          ? String(getArgForClause("period, '') = ?") || "")
+          : normalizedSql.includes("period = ?")
+            ? String(getArgForClause("period = ?") || "")
+            : null;
+        const rDept = normalizedSql.includes("department, '') = ?")
+          ? String(getArgForClause("department, '') = ?") || "")
+          : normalizedSql.includes("department = ?")
+            ? String(getArgForClause("department = ?") || "")
+            : null;
+        const rInsp = normalizedSql.includes("inspector, '') = ?")
+          ? String(getArgForClause("inspector, '') = ?") || "")
+          : normalizedSql.includes("inspector = ?")
+            ? String(getArgForClause("inspector = ?") || "")
+            : null;
         const cName = normalizedSql.includes("center_name = ?") ? String(getArgForClause("center_name = ?") || "") : null;
+        const includeBlankCenter = normalizedSql.includes("center_name = '' OR center_name IS NULL");
         data["Reports Data"] = (data["Reports Data"] || []).filter((r: any) => {
           const matchDate = String(r.report_date || "") === rDate;
           const matchPeriod = rPeriod === null || String(r.period || "") === rPeriod;
           const matchDept = rDept === null || String(r.department || "") === rDept;
           const matchInsp = rInsp === null || String(r.inspector || "") === rInsp;
-          const matchCenter = cName === null || String(r.center_name || "") === cName;
+          const rowCenter = String(r.center_name || "");
+          const matchCenter = cName === null || rowCenter === cName || (includeBlankCenter && rowCenter.trim() === "");
           return !(matchDate && matchPeriod && matchDept && matchInsp && matchCenter);
         });
       } else if (normalizedSql.includes("WHERE year = ? AND month = ? AND center_name = ?")) {
@@ -470,6 +507,85 @@ const localDbExecutor = {
       return { rows: [] };
     }
 
+    // 13e. Legacy blank-center existence check
+    if (normalizedSql.includes('SELECT 1 AS has_legacy FROM "Reports Data"')) {
+      const data = loadLocalData();
+      const hasLegacy = (data["Reports Data"] || []).some((r: any) => !r.center_name || String(r.center_name).trim() === "");
+      return { rows: hasLegacy ? [{ has_legacy: 1 }] : [] };
+    }
+
+    // 13f. Archive grouped report summaries (zero silent truncation on evaluation row count)
+    if (normalizedSql.includes('GROUP BY report_date') && normalizedSql.includes('FROM "Reports Data"')) {
+      const data = loadLocalData();
+      let list = [...(data["Reports Data"] || [])];
+
+      if (normalizedSql.includes("center_name = ?")) {
+        const targetCenter = String(getArgForClause("center_name = ?") || "");
+        const includeBlankCenter = normalizedSql.includes("center_name = '' OR center_name IS NULL");
+        list = list.filter((r: any) => {
+          const rc = String(r.center_name || "");
+          return rc === targetCenter || (includeBlankCenter && rc.trim() === "");
+        });
+      }
+      if (normalizedSql.includes("report_date >= ?")) {
+        const start = String(getArgForClause("report_date >= ?") || "");
+        list = list.filter((r: any) => String(r.report_date || "") >= start);
+      }
+      if (normalizedSql.includes("report_date <= ?")) {
+        const end = String(getArgForClause("report_date <= ?") || "");
+        list = list.filter((r: any) => String(r.report_date || "") <= end);
+      }
+      if (normalizedSql.includes("department = ?")) {
+        const dept = String(getArgForClause("department = ?") || "");
+        list = list.filter((r: any) => String(r.department || "") === dept);
+      }
+      if (normalizedSql.includes("inspector = ?")) {
+        const insp = String(getArgForClause("inspector = ?") || "");
+        list = list.filter((r: any) => String(r.inspector || "") === insp);
+      }
+
+      const grouped = new Map<string, any>();
+      for (const r of list) {
+        const report_date = String(r.report_date || "");
+        const period = String(r.period || "");
+        const department = String(r.department || "");
+        const inspector = String(r.inspector || "");
+        const key = `${report_date}|||${period}|||${department}|||${inspector}`;
+        let entry = grouped.get(key);
+        if (!entry) {
+          entry = {
+            report_date,
+            period,
+            department,
+            inspector,
+            supervisor: "",
+            yes_count: 0,
+            no_count: 0,
+            total_rows: 0,
+            row_center_name: "",
+            _maxId: 0
+          };
+          grouped.set(key, entry);
+        }
+        const sup = String(r.supervisor || "").trim();
+        if (sup && (!entry.supervisor || sup > entry.supervisor)) {
+          entry.supervisor = sup;
+        }
+        if (r.status === "Yes") entry.yes_count++;
+        if (r.status === "No") entry.no_count++;
+        entry.total_rows++;
+        const rc = String(r.center_name || "");
+        if (rc && rc > entry.row_center_name) entry.row_center_name = rc;
+        entry._maxId = Math.max(entry._maxId, Number(r.id) || 0);
+      }
+
+      const rows = Array.from(grouped.values()).sort((a, b) => {
+        const dCmp = String(b.report_date || "").localeCompare(String(a.report_date || ""));
+        return dCmp !== 0 ? dCmp : b._maxId - a._maxId;
+      });
+      return { rows };
+    }
+
     // 14. Select reports with explicit columns (governed query without SELECT *)
     if (normalizedSql.includes('FROM "Reports Data"')) {
       const data = loadLocalData();
@@ -477,7 +593,11 @@ const localDbExecutor = {
 
       if (normalizedSql.includes("center_name = ?")) {
         const targetCenter = String(getArgForClause("center_name = ?") || "");
-        list = list.filter((r: any) => (r.center_name || "") === targetCenter);
+        const includeBlankCenter = normalizedSql.includes("center_name = '' OR center_name IS NULL");
+        list = list.filter((r: any) => {
+          const rc = String(r.center_name || "");
+          return rc === targetCenter || (includeBlankCenter && rc.trim() === "");
+        });
       }
       if (normalizedSql.includes("report_date = ?")) {
         const filterVal = String(getArgForClause("report_date = ?") || "");
@@ -499,8 +619,29 @@ const localDbExecutor = {
         const end = String(getArgForClause("report_date <= ?") || "");
         list = list.filter((r: any) => r.report_date <= end);
       }
+      if (normalizedSql.includes("department = ?")) {
+        const dept = String(getArgForClause("department = ?") || "");
+        list = list.filter((r: any) => String(r.department || "") === dept);
+      }
+      if (normalizedSql.includes("inspector = ?")) {
+        const insp = String(getArgForClause("inspector = ?") || "");
+        list = list.filter((r: any) => String(r.inspector || "") === insp);
+      }
+      if (normalizedSql.includes("status = 'No'")) {
+        list = list.filter((r: any) => String(r.status || "") === "No");
+      }
 
-      list.sort((a: any, b: any) => String(b.report_date || "").localeCompare(String(a.report_date || "")));
+      if (normalizedSql.includes("ORDER BY report_date DESC, id ASC")) {
+        list.sort((a: any, b: any) => {
+          const dCmp = String(b.report_date || "").localeCompare(String(a.report_date || ""));
+          return dCmp !== 0 ? dCmp : (Number(a.id) || 0) - (Number(b.id) || 0);
+        });
+      } else {
+        list.sort((a: any, b: any) => {
+          const dCmp = String(b.report_date || "").localeCompare(String(a.report_date || ""));
+          return dCmp !== 0 ? dCmp : (Number(b.id) || 0) - (Number(a.id) || 0);
+        });
+      }
       if (normalizedSql.includes("LIMIT ?")) {
         const lim = Number(getArgForClause("LIMIT ?") || 2500);
         list = list.slice(0, lim);
@@ -570,9 +711,15 @@ export async function createInfectionTable() {
         id TEXT PRIMARY KEY,
         name TEXT UNIQUE NOT NULL,
         hospital_name TEXT,
-        created_at TEXT
+        created_at TEXT,
+        inspection_days TEXT DEFAULT '[6,0,1,2,3,4,5]'
       );
     `);
+    try {
+      await db.execute(`ALTER TABLE "Centers" ADD COLUMN inspection_days TEXT DEFAULT '[6,0,1,2,3,4,5]'`);
+    } catch {
+      // Column might already exist
+    }
     console.log("تم التأكد من تصميم جدول المراكز 'Centers' بنجاح!");
 
     // 1. Create "Reports Settings" table (instead of settings)
@@ -624,6 +771,7 @@ export async function createInfectionTable() {
     await db.execute(`CREATE INDEX IF NOT EXISTS idx_reports_center_date ON "Reports Data"(center_name, report_date);`);
     await db.execute(`CREATE INDEX IF NOT EXISTS idx_reports_center_year_month ON "Reports Data"(center_name, year, month, report_date DESC);`);
     await db.execute(`CREATE INDEX IF NOT EXISTS idx_reports_dashboard_cover ON "Reports Data"(center_name, report_date DESC, department, status);`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_reports_center_status_date ON "Reports Data"(center_name, status, report_date DESC);`);
     console.log("تم التأكد من بناء الفهارس المركبة والمغطية (Composite & Covering Indexes) بنجاح لترشيد استهلاك القراءات السحابية!");
 
   } catch (error) {
@@ -639,117 +787,4 @@ export async function addIncident(type: string, date: string, staff: string) {
     sql: "INSERT INTO inf_incidents (incident_type, report_date, staff_name) VALUES (?, ?, ?)",
     args: [type, date, staff],
   });
-}
-
-/**
- * Checks if settings and reports are empty and runs migration automatically
- */
-async function checkAndAutoMigrate() {
-  const sheetId = process.env.VITE_SHEET_ID;
-  if (!sheetId) return;
-
-  try {
-    const settingsCount = await db.execute('SELECT COUNT(*) as count FROM "Reports Settings"');
-    const reportsCount = await db.execute('SELECT COUNT(*) as count FROM "Reports Data"');
-
-    const sCount = (settingsCount.rows[0] as any)?.count || 0;
-    const rCount = (reportsCount.rows[0] as any)?.count || 0;
-
-    if (sCount === 0 && rCount === 0) {
-      console.log("Database is empty. Initiating automatic migration from Google Sheets...");
-      await importFromGoogleSheets();
-    }
-  } catch (err) {
-    console.warn("Failed to perform auto-migration checks:", err);
-  }
-}
-
-/**
- * Imports configuration settings and report evaluations from Google Sheets
- */
-export async function importFromGoogleSheets() {
-  const sheetId = process.env.VITE_SHEET_ID;
-  const apiUrl = "https://script.google.com/macros/s/AKfycbx2u2N0sow8r_2Gm1iBmygjZXgT_RiKV-YSDi-B0QmSZu0rI0LDvGdVYB5tLIrZ7VZZXQ/exec";
-
-  if (!sheetId) {
-    throw new Error("VITE_SHEET_ID environment variable is missing.");
-  }
-
-  console.log("Executing Google Sheets to Turso import...");
-
-  try {
-    // 1. Fetch and import Settings
-    const settingsRes = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ method: 'getSettings', args: [], sheetId })
-    });
-    const settingsJson: any = await settingsRes.json();
-    if (settingsJson && settingsJson.success && settingsJson.data) {
-      const settingsObj = settingsJson.data;
-      for (const [key, val] of Object.entries(settingsObj)) {
-        await db.execute({
-          sql: 'INSERT OR REPLACE INTO "Reports Settings" (key, value) VALUES (?, ?)',
-          args: [key, typeof val === 'object' ? JSON.stringify(val) : String(val)]
-        });
-      }
-      console.log("Successfully imported settings from Google Sheets.");
-    }
-
-    // 2. Fetch and import Reports Data
-    const reportsRes = await fetch(apiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ method: 'getReportData', args: [], sheetId })
-    });
-    const reportsJson: any = await reportsRes.json();
-    if (reportsJson && reportsJson.success && Array.isArray(reportsJson.data)) {
-      const rows = reportsJson.data;
-      console.log(`Retrieved ${rows.length} reports from Google Sheets. Importing to Turso...`);
-
-      // Clear existing records to avoid duplicates if re-running
-      await db.execute('DELETE FROM "Reports Data"');
-
-      const statements: any[] = [];
-      for (const row of rows) {
-        // Row index mappings:
-        // 0: Date (YYYY-MM-DD), 1: Month, 2: Year, 3: Period, 4: Dept, 5: Inspector, 6: Supervisor, 7: Procedure, 8: Status, 9: Note, 10: Rec, 11: Timestamp
-        if (row && row.length >= 9) {
-          statements.push({
-            sql: `INSERT INTO "Reports Data" (
-              report_date, month, year, period, department, inspector, supervisor, procedure, status, note, rec, timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            args: [
-              row[0] !== undefined ? String(row[0]) : "",
-              row[1] !== undefined ? Number(row[1]) : null,
-              row[2] !== undefined ? Number(row[2]) : null,
-              row[3] !== undefined ? String(row[3]) : "",
-              row[4] !== undefined ? String(row[4]) : "",
-              row[5] !== undefined ? String(row[5]) : "",
-              row[6] !== undefined ? String(row[6]) : "",
-              row[7] !== undefined ? String(row[7]) : "",
-              row[8] !== undefined ? String(row[8]) : "",
-              row[9] !== undefined ? String(row[9]) : "",
-              row[10] !== undefined ? String(row[10]) : "",
-              row[11] !== undefined ? String(row[11]) : ""
-            ]
-          });
-        }
-      }
-
-      const chunkSize = 500;
-      for (let i = 0; i < statements.length; i += chunkSize) {
-        const chunk = statements.slice(i, i + chunkSize);
-        console.log(`Executing batch import of ${chunk.length} items (${i} to ${i + chunk.length})...`);
-        await db.batch(chunk, "write");
-      }
-
-      console.log(`Successfully imported ${rows.length} reports from Google Sheets.`);
-    }
-
-    return { success: true, message: "تم استيراد البيانات من Google Sheets إلى Turso بنجاح!" };
-  } catch (error: any) {
-    console.error("Google Sheets import failed:", error);
-    throw new Error("خطأ أثناء استيراد البيانات: " + error.message);
-  }
 }

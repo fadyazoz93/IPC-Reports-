@@ -16,8 +16,8 @@ app.use((req: Request, res: Response, next) => {
   next();
 });
 
-// Enable JSON parsing
-app.use(express.json());
+// Enable JSON parsing (allow multi-department report batches safely)
+app.use(express.json({ limit: '5mb' }));
 
 // Initialize SQLite database, tables, and mandatory indexes
 createInfectionTable().then(() => {
@@ -41,6 +41,163 @@ const REPORT_COLUMNS = [
   'rec',
   'timestamp'
 ].join(', ');
+
+// Check once (cached in RAM) whether pre-multi-center rows with empty/NULL center_name exist
+// and whether the active center is the primary (first) center so older unmigrated rows remain visible without cross-center leakage.
+async function shouldIncludeLegacyBlankCenter(cleanCenter: string): Promise<boolean> {
+  if (!cleanCenter) return false;
+  const cacheKey = `report:legacy_blank_center:${cleanCenter}`;
+  const cached = memoryCache.get<boolean>(cacheKey);
+  if (typeof cached === 'boolean') return cached;
+
+  try {
+    const legacyCheck = await db.execute(
+      `SELECT 1 AS has_legacy FROM "Reports Data" WHERE center_name = '' OR center_name IS NULL LIMIT 1`
+    );
+    if (!legacyCheck.rows || legacyCheck.rows.length === 0) {
+      memoryCache.set(cacheKey, false, 10 * 60 * 1000);
+      return false;
+    }
+
+    const firstCenterRes = await db.execute(
+      `SELECT name FROM "Centers" ORDER BY created_at ASC LIMIT 1`
+    );
+    const primaryName = String((firstCenterRes.rows?.[0] as any)?.name || '').trim();
+    const include = Boolean(primaryName && primaryName === cleanCenter);
+    memoryCache.set(cacheKey, include, 10 * 60 * 1000);
+    return include;
+  } catch {
+    return false;
+  }
+}
+
+const DEFAULT_INSPECTION_DAYS: number[] = [6, 0, 1, 2, 3, 4, 5];
+
+function parseInspectionDays(raw: any, fallbackToDefault = true): number[] {
+  let arr: any[] | null = null;
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = null;
+    }
+  }
+  if (!arr) return fallbackToDefault ? [...DEFAULT_INSPECTION_DAYS] : [];
+  const unique = Array.from(
+    new Set<number>(
+      arr
+        .map((d: any) => Number(d))
+        .filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 6)
+    )
+  );
+  if (unique.length === 0) return fallbackToDefault ? [...DEFAULT_INSPECTION_DAYS] : [];
+  // Keep Saturday-first Arabic week ordering [6,0,1,2,3,4,5]
+  return DEFAULT_INSPECTION_DAYS.filter(d => unique.includes(d));
+}
+
+async function remapCenterReportDates(cleanCenter: string, allowedDaysArr: number[]): Promise<number> {
+  if (allowedDaysArr.length === 0 || allowedDaysArr.length >= 7) return 0;
+
+  let remappedDatesCount = 0;
+  const allowedSet = new Set<number>(allowedDaysArr);
+  const datesSql = cleanCenter
+    ? 'SELECT DISTINCT report_date FROM "Reports Data" WHERE center_name = ? ORDER BY report_date ASC'
+    : 'SELECT DISTINCT report_date FROM "Reports Data" ORDER BY report_date ASC';
+  const datesArgs = cleanCenter ? [cleanCenter] : [];
+  const existingDatesRes = await db.execute(datesSql, datesArgs);
+
+  const validFormatDates: string[] = Array.from(
+    new Set<string>(
+      (existingDatesRes.rows || [])
+        .map((r: any) => String(r.report_date || '').trim())
+        .filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    )
+  ).sort();
+
+  const byMonth = new Map<string, string[]>();
+  for (const ymd of validFormatDates) {
+    const ym = ymd.slice(0, 7);
+    if (!byMonth.has(ym)) byMonth.set(ym, []);
+    byMonth.get(ym)!.push(ymd);
+  }
+
+  const dateUpdateStatements: any[] = [];
+  for (const [ym, monthDates] of byMonth.entries()) {
+    const [yStr, mStr] = ym.split('-');
+    const yearNum = Number(yStr);
+    const monthNum = Number(mStr);
+    const daysInMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
+
+    const allowedCandidates: { day: number; ymd: string }[] = [];
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dow = new Date(Date.UTC(yearNum, monthNum - 1, day)).getUTCDay();
+      if (allowedSet.has(dow)) {
+        allowedCandidates.push({
+          day,
+          ymd: `${yStr}-${mStr}-${String(day).padStart(2, '0')}`
+        });
+      }
+    }
+    if (allowedCandidates.length === 0) continue;
+
+    const occupied = new Set<string>();
+    const invalidDates: { day: number; ymd: string }[] = [];
+
+    for (const ymd of monthDates) {
+      const day = Number(ymd.slice(8, 10));
+      const dow = new Date(Date.UTC(yearNum, monthNum - 1, day)).getUTCDay();
+      if (allowedSet.has(dow)) {
+        occupied.add(ymd);
+      } else {
+        invalidDates.push({ day, ymd });
+      }
+    }
+
+    if (invalidDates.length === 0) continue;
+
+    for (const inv of invalidDates) {
+      const sortByNearest = (a: { day: number; ymd: string }, b: { day: number; ymd: string }) => {
+        const diffA = Math.abs(a.day - inv.day);
+        const diffB = Math.abs(b.day - inv.day);
+        if (diffA !== diffB) return diffA - diffB;
+        return b.day - a.day;
+      };
+
+      const freeCandidates = allowedCandidates.filter(c => !occupied.has(c.ymd));
+      const pool = freeCandidates.length > 0 ? freeCandidates : allowedCandidates;
+      const best = [...pool].sort(sortByNearest)[0];
+      if (!best || best.ymd === inv.ymd) continue;
+
+      occupied.add(best.ymd);
+      remappedDatesCount++;
+
+      if (cleanCenter) {
+        dateUpdateStatements.push({
+          sql: 'UPDATE "Reports Data" SET report_date = ?, month = ?, year = ? WHERE center_name = ? AND report_date = ?',
+          args: [best.ymd, monthNum, yearNum, cleanCenter, inv.ymd]
+        });
+      } else {
+        dateUpdateStatements.push({
+          sql: 'UPDATE "Reports Data" SET report_date = ?, month = ?, year = ? WHERE report_date = ?',
+          args: [best.ymd, monthNum, yearNum, inv.ymd]
+        });
+      }
+    }
+  }
+
+  if (dateUpdateStatements.length > 0) {
+    const chunkSize = 500;
+    for (let i = 0; i < dateUpdateStatements.length; i += chunkSize) {
+      await db.batch(dateUpdateStatements.slice(i, i + chunkSize), "write");
+    }
+    memoryCache.invalidatePrefix('report:');
+  }
+
+  return remappedDatesCount;
+}
 
 // Safe server-side proxy for public Google Drive logo images (avoids browser CORS/ORB blocks & caches in RAM with 0 DB reads)
 app.get('/api/drive-image', async (req: Request, res: Response) => {
@@ -143,25 +300,56 @@ app.post('/api', async (req: Request, res: Response) => {
         }
 
         const resCenters = await db.execute(
-          'SELECT id, name, hospital_name, created_at FROM "Centers" ORDER BY created_at ASC'
+          'SELECT id, name, hospital_name, created_at, inspection_days FROM "Centers" ORDER BY created_at ASC'
         );
-        let centers = (resCenters.rows || []).map((r: any) => ({
-          id: String(r.id || ''),
-          name: String(r.name || ''),
-          hospital_name: String(r.hospital_name || r.name || ''),
-          created_at: String(r.created_at || '')
-        }));
+        let centers = await Promise.all(
+          (resCenters.rows || []).map(async (r: any) => {
+            const cName = String(r.name || '');
+            let days = parseInspectionDays(r.inspection_days, false);
+            if (days.length === 0) {
+              // Backfill once from legacy settings if the center had custom inspectionDays saved before
+              try {
+                const sRow = await db.execute({
+                  sql: 'SELECT value FROM "Reports Settings" WHERE key = ?',
+                  args: [`settings:${cName}`]
+                });
+                if (sRow.rows && sRow.rows.length > 0) {
+                  const parsedSettings = JSON.parse(String(sRow.rows[0].value));
+                  days = parseInspectionDays(parsedSettings?.inspectionDays, false);
+                }
+              } catch {
+                // ignore parse error
+              }
+              if (days.length === 0) days = [...DEFAULT_INSPECTION_DAYS];
+              try {
+                await db.execute({
+                  sql: 'UPDATE "Centers" SET inspection_days = ? WHERE name = ?',
+                  args: [JSON.stringify(days), cName]
+                });
+              } catch {
+                // ignore backfill write error
+              }
+            }
+            return {
+              id: String(r.id || ''),
+              name: cName,
+              hospital_name: String(r.hospital_name || cName),
+              created_at: String(r.created_at || ''),
+              inspection_days: days
+            };
+          })
+        );
 
         if (centers.length === 0) {
           const nowIso = new Date().toISOString();
           const defaults = [
-            { id: 'center-1', name: 'مستشفى المنيا الجامعى للعيون', hospital_name: 'مستشفى المنيا الجامعى للعيون', created_at: nowIso },
-            { id: 'center-2', name: 'مركز صحة الأسرة بالمنيا', hospital_name: 'مركز صحة الأسرة بالمنيا', created_at: nowIso }
+            { id: 'center-1', name: 'مستشفى المنيا الجامعى للعيون', hospital_name: 'مستشفى المنيا الجامعى للعيون', created_at: nowIso, inspection_days: [...DEFAULT_INSPECTION_DAYS] },
+            { id: 'center-2', name: 'مركز صحة الأسرة بالمنيا', hospital_name: 'مركز صحة الأسرة بالمنيا', created_at: nowIso, inspection_days: [...DEFAULT_INSPECTION_DAYS] }
           ];
           for (const c of defaults) {
             await db.execute({
-              sql: 'INSERT OR REPLACE INTO "Centers" (id, name, hospital_name, created_at) VALUES (?, ?, ?, ?)',
-              args: [c.id, c.name, c.hospital_name, c.created_at]
+              sql: 'INSERT OR REPLACE INTO "Centers" (id, name, hospital_name, created_at, inspection_days) VALUES (?, ?, ?, ?, ?)',
+              args: [c.id, c.name, c.hospital_name, c.created_at, JSON.stringify(c.inspection_days)]
             });
           }
           centers = defaults;
@@ -173,12 +361,19 @@ app.post('/api', async (req: Request, res: Response) => {
       }
 
       case 'addCenter': {
-        const [rawName, rawHospitalName] = args || [];
+        const [rawName, rawHospitalName, rawInspectionDays] = args || [];
         const cleanName = String(rawName || '').trim();
         const cleanHospitalName = String(rawHospitalName || cleanName).trim();
 
         if (!cleanName) {
           throw new Error('يرجى إدخال اسم المركز / المستشفى');
+        }
+
+        const inspectionDays = rawInspectionDays !== undefined
+          ? parseInspectionDays(rawInspectionDays, false)
+          : [...DEFAULT_INSPECTION_DAYS];
+        if (inspectionDays.length === 0) {
+          throw new Error('يرجى تحديد يوم تقييم واحد على الأقل للمركز');
         }
 
         const existing = await db.execute({
@@ -193,12 +388,13 @@ app.post('/api', async (req: Request, res: Response) => {
           id: `center-${Date.now()}`,
           name: cleanName,
           hospital_name: cleanHospitalName,
-          created_at: new Date().toISOString()
+          created_at: new Date().toISOString(),
+          inspection_days: inspectionDays
         };
 
         await db.execute({
-          sql: 'INSERT INTO "Centers" (id, name, hospital_name, created_at) VALUES (?, ?, ?, ?)',
-          args: [newCenter.id, newCenter.name, newCenter.hospital_name, newCenter.created_at]
+          sql: 'INSERT INTO "Centers" (id, name, hospital_name, created_at, inspection_days) VALUES (?, ?, ?, ?, ?)',
+          args: [newCenter.id, newCenter.name, newCenter.hospital_name, newCenter.created_at, JSON.stringify(inspectionDays)]
         });
 
         const initialSettings = {
@@ -211,7 +407,7 @@ app.post('/api', async (req: Request, res: Response) => {
           periods: ['صباحية', 'مسائية', 'سهر'],
           inspectors: ['د. تجريبي', 'م. مكافحة'],
           implementers: ['مشرف مكافحة العدوى', 'رئيس التمريض', 'مسؤول الجودة', 'مشرف السلامة والصحة المهنية'],
-          inspectionDays: [6, 0, 1, 2, 3, 4, 5],
+          inspectionDays,
           procedures: [
             { name: 'غسل الأيدي', note: 'عدم الالتزام باللحظات الخمس', rec: 'إعادة التدريب', depts: [] },
             { name: 'ارتداء الواقيات', note: 'عدم ارتداء الماسك', rec: 'توفير المستلزمات', depts: ['عناية مركزة'] },
@@ -228,6 +424,68 @@ app.post('/api', async (req: Request, res: Response) => {
         memoryCache.delete('centers:all');
         memoryCache.set(`settings:${cleanName}`, initialSettings, 15 * 60 * 1000);
         data = newCenter;
+        break;
+      }
+
+      case 'updateCenterInspectionDays': {
+        const [rawName, rawInspectionDays] = args || [];
+        const cleanCenter = String(rawName || '').trim();
+        if (!cleanCenter) {
+          throw new Error('اسم المركز غير محدد');
+        }
+
+        const validDays = parseInspectionDays(rawInspectionDays, false);
+        if (validDays.length === 0) {
+          throw new Error('يرجى تحديد يوم تقييم واحد على الأقل للمركز');
+        }
+
+        const existing = await db.execute({
+          sql: 'SELECT id, name FROM "Centers" WHERE name = ?',
+          args: [cleanCenter]
+        });
+        if (!existing.rows || existing.rows.length === 0) {
+          throw new Error('المركز غير موجود في قاعدة البيانات');
+        }
+
+        // 1. Persist evaluation days alongside the center record in "Centers"
+        await db.execute({
+          sql: 'UPDATE "Centers" SET inspection_days = ? WHERE name = ?',
+          args: [JSON.stringify(validDays), cleanCenter]
+        });
+
+        // 2. Sync into Reports Settings if a settings entry exists for this center
+        const settingsRow = await db.execute({
+          sql: 'SELECT key, value FROM "Reports Settings" WHERE key = ?',
+          args: [`settings:${cleanCenter}`]
+        });
+        if (settingsRow.rows && settingsRow.rows.length > 0) {
+          try {
+            const parsed = JSON.parse(String(settingsRow.rows[0].value));
+            if (parsed && typeof parsed === 'object') {
+              parsed.inspectionDays = validDays;
+              await db.execute({
+                sql: 'INSERT OR REPLACE INTO "Reports Settings" (key, value) VALUES (?, ?)',
+                args: [`settings:${cleanCenter}`, JSON.stringify(parsed)]
+              });
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+
+        // 3. Remap any previously saved report dates for this center to the nearest allowed day
+        const remappedDatesCount = await remapCenterReportDates(cleanCenter, validDays);
+
+        memoryCache.delete('centers:all');
+        memoryCache.delete(`settings:${cleanCenter}`);
+        memoryCache.invalidatePrefix('report:');
+
+        data = {
+          success: true,
+          centerName: cleanCenter,
+          inspection_days: validDays,
+          remappedDatesCount
+        };
         break;
       }
 
@@ -367,11 +625,27 @@ app.post('/api', async (req: Request, res: Response) => {
           }
         }
 
+        // Always keep settings.inspectionDays synchronized with the authoritative "Centers".inspection_days column
+        if (cleanCenter && settings) {
+          try {
+            const cRow = await db.execute({
+              sql: 'SELECT inspection_days FROM "Centers" WHERE name = ?',
+              args: [cleanCenter]
+            });
+            const centerDays = parseInspectionDays((cRow.rows?.[0] as any)?.inspection_days, false);
+            if (centerDays.length > 0) {
+              settings.inspectionDays = centerDays;
+            }
+          } catch {
+            // fallback to settings.inspectionDays
+          }
+        }
+
         if (settings && !settings.implementers) {
           settings.implementers = ['مشرف مكافحة العدوى', 'رئيس التمريض', 'مسؤول الجودة', 'مشرف السلامة والصحة المهنية'];
         }
         if (settings && !Array.isArray(settings.inspectionDays)) {
-          settings.inspectionDays = [6, 0, 1, 2, 3, 4, 5];
+          settings.inspectionDays = [...DEFAULT_INSPECTION_DAYS];
         }
         if (settings && !settings.teamSignature) {
           settings.teamSignature = 'مشرف مكافحة العدوى';
@@ -396,6 +670,19 @@ app.post('/api', async (req: Request, res: Response) => {
         const sanitizedSettings: Record<string, any> = { ...newSettings };
 
         if (cleanCenter) {
+          // Preserve authoritative center evaluation days stored on the Center record
+          try {
+            const cRow = await db.execute({
+              sql: 'SELECT inspection_days FROM "Centers" WHERE name = ?',
+              args: [cleanCenter]
+            });
+            const centerDays = parseInspectionDays((cRow.rows?.[0] as any)?.inspection_days, false);
+            if (centerDays.length > 0) {
+              sanitizedSettings.inspectionDays = centerDays;
+            }
+          } catch {
+            // ignore
+          }
           await db.execute({
             sql: 'INSERT OR REPLACE INTO "Reports Settings" (key, value) VALUES (?, ?)',
             args: [`settings:${cleanCenter}`, JSON.stringify(sanitizedSettings)]
@@ -495,118 +782,11 @@ app.post('/api', async (req: Request, res: Response) => {
           }
         }
 
-        // Remap any previously saved report dates that no longer fall on allowed inspectionDays
-        // to the nearest allowed inspection day within the same month
-        let remappedDatesCount = 0;
-        const allowedDaysArr: number[] = Array.isArray(sanitizedSettings.inspectionDays)
-          ? Array.from(
-              new Set(
-                sanitizedSettings.inspectionDays
-                  .map((d: any) => Number(d))
-                  .filter((n: number) => !isNaN(n) && n >= 0 && n <= 6)
-              )
-            )
-          : [];
-
-        if (allowedDaysArr.length > 0 && allowedDaysArr.length < 7) {
-          const allowedSet = new Set<number>(allowedDaysArr);
-          const datesSql = cleanCenter
-            ? 'SELECT DISTINCT report_date FROM "Reports Data" WHERE center_name = ? ORDER BY report_date ASC'
-            : 'SELECT DISTINCT report_date FROM "Reports Data" ORDER BY report_date ASC';
-          const datesArgs = cleanCenter ? [cleanCenter] : [];
-          const existingDatesRes = await db.execute(datesSql, datesArgs);
-
-          const validFormatDates: string[] = Array.from(
-            new Set<string>(
-              (existingDatesRes.rows || [])
-                .map((r: any) => String(r.report_date || '').trim())
-                .filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-            )
-          ).sort();
-
-          // Group distinct dates by YYYY-MM
-          const byMonth = new Map<string, string[]>();
-          for (const ymd of validFormatDates) {
-            const ym = ymd.slice(0, 7);
-            if (!byMonth.has(ym)) byMonth.set(ym, []);
-            byMonth.get(ym)!.push(ymd);
-          }
-
-          const dateUpdateStatements: any[] = [];
-          for (const [ym, monthDates] of byMonth.entries()) {
-            const [yStr, mStr] = ym.split('-');
-            const yearNum = Number(yStr);
-            const monthNum = Number(mStr);
-            const daysInMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
-
-            const allowedCandidates: { day: number; ymd: string }[] = [];
-            for (let day = 1; day <= daysInMonth; day++) {
-              const dow = new Date(Date.UTC(yearNum, monthNum - 1, day)).getUTCDay();
-              if (allowedSet.has(dow)) {
-                allowedCandidates.push({
-                  day,
-                  ymd: `${yStr}-${mStr}-${String(day).padStart(2, '0')}`
-                });
-              }
-            }
-            if (allowedCandidates.length === 0) continue;
-
-            const occupied = new Set<string>();
-            const invalidDates: { day: number; ymd: string }[] = [];
-
-            for (const ymd of monthDates) {
-              const day = Number(ymd.slice(8, 10));
-              const dow = new Date(Date.UTC(yearNum, monthNum - 1, day)).getUTCDay();
-              if (allowedSet.has(dow)) {
-                occupied.add(ymd);
-              } else {
-                invalidDates.push({ day, ymd });
-              }
-            }
-
-            if (invalidDates.length === 0) continue;
-
-            // Process chronologically, preferring nearest unoccupied allowed day in the same month
-            // (breaking equal-distance ties toward the later/following day)
-            for (const inv of invalidDates) {
-              const sortByNearest = (a: { day: number; ymd: string }, b: { day: number; ymd: string }) => {
-                const diffA = Math.abs(a.day - inv.day);
-                const diffB = Math.abs(b.day - inv.day);
-                if (diffA !== diffB) return diffA - diffB;
-                // On exact distance tie, prefer the following day (after original date)
-                return b.day - a.day;
-              };
-
-              const freeCandidates = allowedCandidates.filter(c => !occupied.has(c.ymd));
-              const pool = freeCandidates.length > 0 ? freeCandidates : allowedCandidates;
-              const best = [...pool].sort(sortByNearest)[0];
-              if (!best || best.ymd === inv.ymd) continue;
-
-              occupied.add(best.ymd);
-              remappedDatesCount++;
-
-              if (cleanCenter) {
-                dateUpdateStatements.push({
-                  sql: 'UPDATE "Reports Data" SET report_date = ?, month = ?, year = ? WHERE center_name = ? AND report_date = ?',
-                  args: [best.ymd, monthNum, yearNum, cleanCenter, inv.ymd]
-                });
-              } else {
-                dateUpdateStatements.push({
-                  sql: 'UPDATE "Reports Data" SET report_date = ?, month = ?, year = ? WHERE report_date = ?',
-                  args: [best.ymd, monthNum, yearNum, inv.ymd]
-                });
-              }
-            }
-          }
-
-          if (dateUpdateStatements.length > 0) {
-            const chunkSize = 500;
-            for (let i = 0; i < dateUpdateStatements.length; i += chunkSize) {
-              await db.batch(dateUpdateStatements.slice(i, i + chunkSize), "write");
-            }
-            memoryCache.invalidatePrefix('report:');
-          }
-        }
+        // Remap any previously saved report dates if inspectionDays were explicitly updated
+        const allowedDaysArr = parseInspectionDays(sanitizedSettings.inspectionDays, false);
+        const remappedDatesCount = cleanCenter
+          ? 0
+          : await remapCenterReportDates(cleanCenter, allowedDaysArr);
 
         memoryCache.set(cacheKey, sanitizedSettings, 15 * 60 * 1000);
         data = { success: true, propagatedCount, remappedDatesCount };
@@ -697,9 +877,15 @@ app.post('/api', async (req: Request, res: Response) => {
         const timestamp = new Date().toISOString();
 
         const statements: any[] = [];
+        const includeLegacyCenter = cleanCenter
+          ? Boolean(orig.isLegacyCenter) || (await shouldIncludeLegacyBlankCenter(cleanCenter))
+          : false;
         if (cleanCenter) {
+          const centerClause = includeLegacyCenter
+            ? `(center_name = ? OR center_name = '' OR center_name IS NULL)`
+            : 'center_name = ?';
           statements.push({
-            sql: 'DELETE FROM "Reports Data" WHERE center_name = ? AND report_date = ? AND period = ? AND department = ? AND inspector = ?',
+            sql: `DELETE FROM "Reports Data" WHERE ${centerClause} AND report_date = ? AND COALESCE(period, '') = ? AND COALESCE(department, '') = ? AND COALESCE(inspector, '') = ?`,
             args: [
               cleanCenter,
               String(orig.date || '').trim(),
@@ -710,7 +896,7 @@ app.post('/api', async (req: Request, res: Response) => {
           });
         } else {
           statements.push({
-            sql: 'DELETE FROM "Reports Data" WHERE report_date = ? AND period = ? AND department = ? AND inspector = ?',
+            sql: `DELETE FROM "Reports Data" WHERE report_date = ? AND COALESCE(period, '') = ? AND COALESCE(department, '') = ? AND COALESCE(inspector, '') = ?`,
             args: [
               String(orig.date || '').trim(),
               String(orig.period || ''),
@@ -767,14 +953,20 @@ app.post('/api', async (req: Request, res: Response) => {
         const rDept = String(payload.department || '');
         const rInsp = String(payload.inspector || '');
 
+        const includeLegacyCenter = cleanCenter
+          ? Boolean(payload.isLegacyCenter) || (await shouldIncludeLegacyBlankCenter(cleanCenter))
+          : false;
         if (cleanCenter) {
+          const centerClause = includeLegacyCenter
+            ? `(center_name = ? OR center_name = '' OR center_name IS NULL)`
+            : 'center_name = ?';
           await db.execute({
-            sql: 'DELETE FROM "Reports Data" WHERE center_name = ? AND report_date = ? AND period = ? AND department = ? AND inspector = ?',
+            sql: `DELETE FROM "Reports Data" WHERE ${centerClause} AND report_date = ? AND COALESCE(period, '') = ? AND COALESCE(department, '') = ? AND COALESCE(inspector, '') = ?`,
             args: [cleanCenter, rDate, rPeriod, rDept, rInsp]
           });
         } else {
           await db.execute({
-            sql: 'DELETE FROM "Reports Data" WHERE report_date = ? AND period = ? AND department = ? AND inspector = ?',
+            sql: `DELETE FROM "Reports Data" WHERE report_date = ? AND COALESCE(period, '') = ? AND COALESCE(department, '') = ? AND COALESCE(inspector, '') = ?`,
             args: [rDate, rPeriod, rDept, rInsp]
           });
         }
@@ -810,26 +1002,39 @@ app.post('/api', async (req: Request, res: Response) => {
         const sqlArgs: any[] = [];
 
         if (cleanCenter) {
-          whereClauses.push('center_name = ?');
+          const includeLegacy = await shouldIncludeLegacyBlankCenter(cleanCenter);
+          whereClauses.push(
+            includeLegacy
+              ? `(center_name = ? OR center_name = '' OR center_name IS NULL)`
+              : 'center_name = ?'
+          );
           sqlArgs.push(cleanCenter);
         }
 
-        let queryLimit = 2500;
+        let queryLimit = 25000;
         if (filterType === 'daily') {
           whereClauses.push('report_date = ?');
           sqlArgs.push(filterValue);
-          queryLimit = 500;
+          queryLimit = 2000;
         } else if (filterType === 'monthly') {
           const [y, m] = String(filterValue).split('-');
           whereClauses.push('year = ? AND month = ?');
           sqlArgs.push(Number(y), Number(m));
+          queryLimit = 15000;
         } else if (filterType === 'yearly') {
           whereClauses.push('year = ?');
           sqlArgs.push(Number(filterValue));
-          queryLimit = 5000;
+          queryLimit = 50000;
         } else if (filterType === 'range' && filterValue) {
-          whereClauses.push('report_date >= ? AND report_date <= ?');
-          sqlArgs.push(filterValue.start, filterValue.end);
+          if (filterValue.start) {
+            whereClauses.push('report_date >= ?');
+            sqlArgs.push(filterValue.start);
+          }
+          if (filterValue.end) {
+            whereClauses.push('report_date <= ?');
+            sqlArgs.push(filterValue.end);
+          }
+          queryLimit = 25000;
         }
 
         if (whereClauses.length > 0) {
@@ -855,6 +1060,149 @@ app.post('/api', async (req: Request, res: Response) => {
         ]);
 
         memoryCache.set(cacheKey, data, 10 * 60 * 1000);
+        break;
+      }
+
+      // ----------------------------------------------------
+      // 4a. Archive Reports Retrieval (Grouped Summaries + Violations Only — Zero Silent Truncation)
+      // ----------------------------------------------------
+      case 'getArchiveReports': {
+        const [filtersObj, centerName] = args || [];
+        const filters = filtersObj && typeof filtersObj === 'object' ? filtersObj : {};
+        const cleanCenter = String(centerName || '').trim();
+        const scopeKey = cleanCenter || 'global';
+
+        const start = String(filters.start || '').trim();
+        const end = String(filters.end || '').trim();
+        const department = String(filters.department || '').trim();
+        const inspector = String(filters.inspector || '').trim();
+        const allDates = Boolean(filters.allDates) || (!start && !end);
+
+        const cacheKey = `report:${scopeKey}:archive:${allDates ? 'all' : `${start}_${end}`}:${department}:${inspector}`;
+        const cachedArchive = memoryCache.get<any[]>(cacheKey);
+        if (cachedArchive) {
+          data = cachedArchive;
+          break;
+        }
+
+        const whereClauses: string[] = [];
+        const sqlArgs: any[] = [];
+
+        if (cleanCenter) {
+          const includeLegacy = await shouldIncludeLegacyBlankCenter(cleanCenter);
+          whereClauses.push(
+            includeLegacy
+              ? `(center_name = ? OR center_name = '' OR center_name IS NULL)`
+              : 'center_name = ?'
+          );
+          sqlArgs.push(cleanCenter);
+        }
+
+        if (!allDates) {
+          if (start) {
+            whereClauses.push('report_date >= ?');
+            sqlArgs.push(start);
+          }
+          if (end) {
+            whereClauses.push('report_date <= ?');
+            sqlArgs.push(end);
+          }
+        }
+
+        if (department) {
+          whereClauses.push('department = ?');
+          sqlArgs.push(department);
+        }
+        if (inspector) {
+          whereClauses.push('inspector = ?');
+          sqlArgs.push(inspector);
+        }
+
+        const whereSql = whereClauses.length > 0 ? ' WHERE ' + whereClauses.join(' AND ') : '';
+
+        // Query 1: All distinct report headers in range (never truncated by compliant 'Yes' procedure rows)
+        const summarySql = `
+          SELECT
+            report_date,
+            COALESCE(period, '') AS period,
+            COALESCE(department, '') AS department,
+            COALESCE(inspector, '') AS inspector,
+            MAX(CASE WHEN supervisor IS NOT NULL AND TRIM(supervisor) != '' THEN supervisor ELSE '' END) AS supervisor,
+            SUM(CASE WHEN status = 'Yes' THEN 1 ELSE 0 END) AS yes_count,
+            SUM(CASE WHEN status = 'No' THEN 1 ELSE 0 END) AS no_count,
+            COUNT(*) AS total_rows,
+            MAX(COALESCE(center_name, '')) AS row_center_name
+          FROM "Reports Data"
+          ${whereSql}
+          GROUP BY report_date, COALESCE(period, ''), COALESCE(department, ''), COALESCE(inspector, '')
+          ORDER BY report_date DESC, MAX(id) DESC
+        `;
+
+        // Query 2: Only violation rows (status = 'No') needed for view/print/edit modals
+        const violationsWhere = whereClauses.length > 0
+          ? ` WHERE ${whereClauses.join(' AND ')} AND status = 'No'`
+          : ` WHERE status = 'No'`;
+        const violationsSql = `
+          SELECT ${REPORT_COLUMNS}
+          FROM "Reports Data"
+          ${violationsWhere}
+          ORDER BY report_date DESC, id ASC
+        `;
+
+        const [summaryRes, violationsRes] = await Promise.all([
+          db.execute(summarySql, sqlArgs),
+          db.execute(violationsSql, sqlArgs)
+        ]);
+
+        const violationsByKey = new Map<string, any[][]>();
+        for (const row of (violationsRes.rows || []) as any[]) {
+          const rDate = String(row.report_date || '');
+          const rPeriod = String(row.period || '');
+          const rDept = String(row.department || '');
+          const rInsp = String(row.inspector || '');
+          const key = `${rDate}|||${rPeriod}|||${rDept}|||${rInsp}`;
+          if (!violationsByKey.has(key)) {
+            violationsByKey.set(key, []);
+          }
+          violationsByKey.get(key)!.push([
+            rDate,
+            row.month,
+            row.year,
+            rPeriod,
+            rDept,
+            rInsp,
+            String(row.supervisor || ''),
+            String(row.procedure || ''),
+            String(row.status || 'No'),
+            String(row.note || ''),
+            String(row.rec || ''),
+            String(row.timestamp || '')
+          ]);
+        }
+
+        const reports = (summaryRes.rows || []).map((row: any) => {
+          const rDate = String(row.report_date || '');
+          const rPeriod = String(row.period || '');
+          const rDept = String(row.department || '');
+          const rInsp = String(row.inspector || '');
+          const key = `${rDate}|||${rPeriod}|||${rDept}|||${rInsp}`;
+          const rowCenter = String(row.row_center_name || '').trim();
+          return {
+            date: rDate,
+            period: rPeriod,
+            dept: rDept,
+            inspector: rInsp,
+            supervisor: String(row.supervisor || ''),
+            yesCount: Number(row.yes_count) || 0,
+            noCount: Number(row.no_count) || 0,
+            totalRows: Number(row.total_rows) || 0,
+            isLegacyCenter: Boolean(cleanCenter && rowCenter === ''),
+            rows: violationsByKey.get(key) || []
+          };
+        });
+
+        memoryCache.set(cacheKey, reports, 10 * 60 * 1000);
+        data = reports;
         break;
       }
 
@@ -1027,8 +1375,8 @@ app.post('/api', async (req: Request, res: Response) => {
             ? `SELECT ${REPORT_COLUMNS} FROM "Reports Data" WHERE year = ? AND month = ? AND center_name = ? ORDER BY report_date DESC, id DESC LIMIT ?`
             : `SELECT ${REPORT_COLUMNS} FROM "Reports Data" WHERE year = ? AND month = ? ORDER BY report_date DESC, id DESC LIMIT ?`;
           const srcArgs = cleanCenter
-            ? [srcYear, srcMonth, cleanCenter, 2500]
-            : [srcYear, srcMonth, 2500];
+            ? [srcYear, srcMonth, cleanCenter, 15000]
+            : [srcYear, srcMonth, 15000];
 
           const srcResult = await db.execute(srcSql, srcArgs);
           sourceRows = srcResult.rows.map(row => [
@@ -1133,6 +1481,7 @@ app.post('/api', async (req: Request, res: Response) => {
         memoryCache.delete(`report:${scopeKey}:last_saved_month`);
         memoryCache.invalidatePrefix(`report:${scopeKey}:daily:${targetMonth}`);
         memoryCache.invalidatePrefix(`report:${scopeKey}:range:`);
+        memoryCache.invalidatePrefix(`report:${scopeKey}:archive:`);
 
         data = {
           success: true,
